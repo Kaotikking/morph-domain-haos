@@ -137,3 +137,4 @@ def build_morph_window(status: dict[str, Any], operations: dict[str, Any], now: 
     result["window_digest"] = sha256(_canonical(result).encode()).hexdigest()
     return deepcopy(result)
 
+

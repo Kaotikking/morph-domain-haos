@@ -100,3 +100,4 @@ def history(ledger: Any) -> dict[str, Any]:
             if op.get("operation_kind") == "BATTLE_BETA" and isinstance(op.get("result"), dict)]
     return {"schema": BATTLE_SCHEMA, "mode": "UNRANKED_SPARRING", "battles": rows[-25:]}
 
+

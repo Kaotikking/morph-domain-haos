@@ -90,6 +90,110 @@ def sha256_json(value: Any) -> str:
     return hashlib.sha256(canonical_json(value).encode()).hexdigest()
 
 
+def _reconcile_retained_chronicle(current: dict[str, Any] | None, successor: dict[str, Any], *, merge_host_suffix: bool = False) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Preserve the owner archive; return detached data or reject before mutation.
+
+    The Frame receives a portable snapshot, while the owner ledger may retain
+    archive rows. Existing archive semantics bind their chain to the portable
+    base. Only the existing host-return path may stage its exact verified
+    portable suffix through the owner's archive writer. Generic inbound keeps
+    the merge hold because its known client requires matching digest receipts.
+    This does not authenticate a Frame or admit a transfer road.
+    """
+    result = deepcopy(successor)
+    new_core = result.get("payload", {}).get("morph_core", {})
+    is_nine = isinstance(new_core, dict) and new_core.get("schema") == "serein.morph-nine-core.v1"
+    new_marker = new_core.get("knowledge", {}).get("learned", {}).get("chronicle_archive") if is_nine else None
+    if current is None:
+        if new_marker is not None:
+            raise TransferError("ARCHIVE_INTEGRITY_FAILED", "snapshot references an archive absent from the ledger")
+        return result, None
+    previous = current.get("snapshot")
+    if not isinstance(previous, dict) or not hmac.compare_digest(validate_snapshot(previous), str(current.get("snapshot_digest"))):
+        raise TransferError("SNAPSHOT_CONFLICT", "retained predecessor snapshot differs")
+    old_core = previous.get("payload", {}).get("morph_core", {})
+    old_nine = isinstance(old_core, dict) and old_core.get("schema") == "serein.morph-nine-core.v1"
+    old_marker = old_core.get("knowledge", {}).get("learned", {}).get("chronicle_archive") if old_nine else None
+    habitat = current.get("habitat")
+    if habitat is not None and not isinstance(habitat, dict):
+        raise TransferError("ARCHIVE_INTEGRITY_FAILED", "retained habitat is invalid")
+    copied_habitat = deepcopy(habitat)
+    # Retaining the owner's habitat must not silently contradict the incoming
+    # nine-Core location. A real place transition requires owner reconciliation.
+    if (habitat is not None and "place" in habitat and is_nine and
+        habitat["place"] != new_core["cloud"]["place"]):
+        raise TransferError("HABITAT_RECONCILIATION_REQUIRED", "retained habitat and successor place differ")
+    archive = habitat.get("chronicle_archive") if habitat is not None else None
+    if old_marker is None and archive is None:
+        if new_marker is not None:
+            raise TransferError("ARCHIVE_INTEGRITY_FAILED", "successor introduced an unbound archive marker")
+        return result, copied_habitat
+    if not old_nine or not is_nine or not isinstance(archive, dict):
+        raise TransferError("ARCHIVE_INTEGRITY_FAILED", "archive has no matching nine-Core state")
+    old_events = old_core["memory"]["chronicle"]["events"]
+    new_events = new_core["memory"]["chronicle"]["events"]
+    base = sha256_json(old_events)
+    rows = archive.get("rows")
+    if archive.get("schema") != "serein.morph-chronicle-archive.v1" or archive.get("base_digest") != base or not isinstance(rows, list):
+        raise TransferError("ARCHIVE_INTEGRITY_FAILED", "archive base or rows differ")
+    previous_digest = base
+    seen = {event["event_id"] for event in old_events}
+    event_probe = deepcopy(old_core)
+    event_probe["memory"]["chronicle"]["events"] = []
+    for sequence, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or type(row.get("sequence")) is not int or row["sequence"] != sequence:
+            raise TransferError("ARCHIVE_INTEGRITY_FAILED", "archive sequence differs")
+        event = row.get("event")
+        if not isinstance(event, dict) or not isinstance(event.get("event_id"), str) or not event["event_id"] or event["event_id"] in seen:
+            raise TransferError("ARCHIVE_INTEGRITY_FAILED", "archive event is missing or duplicated")
+        event_probe["memory"]["chronicle"]["events"] = [event]
+        try:
+            validate_morph_core(event_probe)
+        except MorphCoreError as err:
+            raise TransferError("ARCHIVE_INTEGRITY_FAILED", "archive event violates the owner Core schema") from err
+        digest = hashlib.sha256((previous_digest + "\n" + canonical_json(event)).encode()).hexdigest()
+        if row.get("previous_digest") != previous_digest or row.get("digest") != digest:
+            raise TransferError("ARCHIVE_INTEGRITY_FAILED", "archive chain differs")
+        seen.add(event["event_id"])
+        previous_digest = digest
+    expected_marker = {"count": len(rows), "head_sha256": previous_digest} if rows else None
+    if (old_marker != expected_marker or new_marker != old_marker or
+        (old_marker is not None and (not isinstance(old_marker, dict) or type(old_marker.get("count")) is not int)) or
+        (new_marker is not None and (not isinstance(new_marker, dict) or type(new_marker.get("count")) is not int))):
+        raise TransferError("ARCHIVE_INTEGRITY_FAILED", "archive marker differs")
+    if new_events[:len(old_events)] != old_events:
+        raise TransferError("CHRONICLE_REWRITE", "portable chronicle predecessor changed")
+    appended = new_events[len(old_events):]
+    if any(event.get("event_id") in seen for event in appended):
+        raise TransferError("REPLAY_CONFLICT", "successor duplicates an archived event")
+    if appended and not merge_host_suffix:
+        raise TransferError("ARCHIVE_MERGE_UNPROVEN", "portable append conflicts with the retained archive base")
+    if appended:
+        prior_rows = deepcopy(copied_habitat["chronicle_archive"]["rows"])
+        new_core["memory"]["chronicle"]["events"] = deepcopy(old_events)
+        detached = {"snapshot": result, "habitat": copied_habitat}
+        for event in appended:
+            append_nine_core_event(detached, event)
+        merged = copied_habitat["chronicle_archive"]
+        if (merged.get("base_digest") != base or merged["rows"][:len(prior_rows)] != prior_rows or
+                [row.get("event") for row in merged["rows"][len(prior_rows):]] != appended):
+            raise TransferError("ARCHIVE_INTEGRITY_FAILED", "host suffix reconciliation differs")
+        try:
+            verify_successor(old_core, new_core)
+        except MorphCoreError as err:
+            raise TransferError(err.code, str(err)) from err
+        result["sha256"] = sha256_json(result["payload"])
+        validate_snapshot(result)
+    return result, copied_habitat
+
+def validate_retained_chronicle_archive(snapshot: dict[str, Any], habitat: Any) -> None:
+    """Read-only compatibility entry to the one retained owner reconciler."""
+    _reconcile_retained_chronicle(
+        {"snapshot": snapshot, "snapshot_digest": validate_snapshot(snapshot), "habitat": habitat},
+        snapshot,
+    )
+
+
 def append_nine_core_event(morph: dict[str, Any], event: dict[str, Any]) -> None:
     """Append once, retaining later history in the sole HAOS Morph ledger."""
     core = morph["snapshot"]["payload"]["morph_core"]
@@ -233,6 +337,125 @@ def refresh_snapshot(morph: dict[str, Any]) -> None:
     morph["snapshot_digest"] = validate_snapshot(snapshot)
 
 
+def _host_return_time_allowed(event, server_now, policy):
+    """Default conservative zero-skew; policy must be a trusted local binding."""
+    if policy is None:
+        return event <= server_now
+    if not callable(policy):
+        raise TransferError("INVALID_TIME_POLICY", "time policy is not callable")
+    try:
+        allowed = policy(event, server_now)
+    except Exception as err:
+        raise TransferError("INVALID_TIME_POLICY", "time policy failed") from err
+    if type(allowed) is not bool:
+        raise TransferError("INVALID_TIME_POLICY", "time policy must return an exact boolean")
+    return allowed
+
+def _frame_extension_successor(previous, successor, founder_id, engine_version):
+    """Known Frame profile only; unknown content remains byte-value identical."""
+    if sha256_json(previous) == sha256_json(successor):
+        return
+    known = {"serein.esphome.spark-life-extension.v1": "AIR",
+             "serein.esphome.sentinel-life-extension.v1": "EARTH"}
+    if not isinstance(previous, dict) or not isinstance(successor, dict):
+        raise TransferError("ENGINE_EXTENSION_SUCCESSOR_UNPROVEN", "extension envelope changed")
+    schema = previous.get("schema")
+    if schema not in known or successor.get("schema") != schema:
+        raise TransferError("ENGINE_EXTENSION_SUCCESSOR_UNPROVEN", "unknown or changed extension profile")
+    expected_founder = "SPARK" if known[schema] == "AIR" else "SENTINEL"
+    if founder_id != expected_founder or engine_version != ESPHOME_ENGINE_VERSION:
+        raise TransferError("ENGINE_EXTENSION_SUCCESSOR_UNPROVEN", "Frame profile is not bound to retained founder and engine")
+    old, new = previous.get("payload"), successor.get("payload")
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        raise TransferError("ENGINE_EXTENSION_SUCCESSOR_UNPROVEN", "extension payload is not an object")
+    modeled = {"birth_epoch", "care_counts", "development_q8", "elemental_mastery_q16",
+               "expression_stage", "founder_encounters", "founder_seen_mask",
+               "growth_q16", "world_location"}
+    if sha256_json({k:v for k,v in old.items() if k not in modeled}) != sha256_json({k:v for k,v in new.items() if k not in modeled}):
+        raise TransferError("ENGINE_EXTENSION_SUCCESSOR_UNPROVEN", "unmodeled extension fields changed")
+    if any(k not in new for k in old):
+        raise TransferError("ENGINE_EXTENSION_SUCCESSOR_UNPROVEN", "extension fields removed")
+    def integer(obj, key, upper, lower=0):
+        value = obj[key]
+        if type(value) is not int or value < lower or value > upper:
+            raise TransferError("INVALID_ENGINE_EXTENSION", f"{key} is invalid for the Frame profile")
+        return value
+    def nondecreasing(key, upper):
+        if key in old or key in new:
+            after = integer(new, key, upper)
+            before = integer(old, key, upper) if key in old else 0
+            if after < before:
+                raise TransferError("LIFE_REGRESSION", f"engine extension {key} regressed")
+    nondecreasing("growth_q16", 65535)
+    nondecreasing("founder_encounters", 4294967295)
+    if "birth_epoch" in old or "birth_epoch" in new:
+        after = integer(new, "birth_epoch", 4294967295)
+        before = integer(old, "birth_epoch", 4294967295) if "birth_epoch" in old else 0
+        if before != 0 and after != before:
+            raise TransferError("IDENTITY_CONFLICT", "Frame birth epoch changed")
+    if "development_q8" in new:
+        integer(new, "development_q8", 255)
+    if "world_location" in new:
+        integer(new, "world_location", 2147483647, -2147483648)
+    if "founder_seen_mask" in old or "founder_seen_mask" in new:
+        after = integer(new, "founder_seen_mask", 4294967295)
+        before = integer(old, "founder_seen_mask", 4294967295) if "founder_seen_mask" in old else 0
+        if before & ~after:
+            raise TransferError("LIFE_REGRESSION", "founder seen mask lost evidence")
+    if "expression_stage" in old or "expression_stage" in new:
+        after = integer(new, "expression_stage", 255)
+        before = integer(old, "expression_stage", 255) if "expression_stage" in old else 255
+        if after not in {0,1,2,3,4,255} or before not in {0,1,2,3,4,255}:
+            raise TransferError("INVALID_ENGINE_EXTENSION", "unknown Frame expression stage")
+        if before != 255 and (after == 255 or after < before):
+            raise TransferError("LIFE_REGRESSION", "Frame expression stage regressed")
+    for field in ("care_counts", "elemental_mastery_q16"):
+        if field not in old and field not in new:
+            continue
+        before, after = old.get(field, {}), new.get(field)
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            raise TransferError("INVALID_ENGINE_EXTENSION", f"{field} must be a map")
+        permitted = {"feed", "water", "play", "rest"} if field == "care_counts" else {known[schema]}
+        if sha256_json({k:v for k,v in before.items() if k not in permitted}) != sha256_json({k:v for k,v in after.items() if k not in permitted}):
+            raise TransferError("ENGINE_EXTENSION_SUCCESSOR_UNPROVEN", f"unmodeled {field} changed")
+        for key in permitted:
+            if key in before and key not in after:
+                raise TransferError("LIFE_REGRESSION", f"{field}.{key} removed")
+            if key in after:
+                upper = 4294967295 if field == "care_counts" else 65535
+                next_value = integer(after, key, upper)
+                prior_value = integer(before, key, upper) if key in before else 0
+                if next_value < prior_value:
+                    raise TransferError("LIFE_REGRESSION", f"{field}.{key} regressed")
+
+def _frame_extension_core_consistency(previous, successor):
+    """Changed modeled history must survive the existing core projection."""
+    if (previous.get("schema") != MORPH_CORE_LIFE_SCHEMA
+            or successor.get("schema") != MORPH_CORE_LIFE_SCHEMA):
+        return
+    a = previous["payload"]["engine_extension"]
+    b = successor["payload"]["engine_extension"]
+    schema = a.get("schema")
+    if schema not in {"serein.esphome.spark-life-extension.v1",
+                      "serein.esphome.sentinel-life-extension.v1"}:
+        return
+    old, new = a["payload"], b["payload"]
+    core = successor["payload"]["morph_core"]
+    life = core["memory"]["life"] if core.get("schema") == "serein.morph-nine-core.v1" else core["life"]
+    if old.get("growth_q16") != new.get("growth_q16") and "growth_q16" in new:
+        if life["growth_q16"] < new["growth_q16"]:
+            raise TransferError("LIFE_REGRESSION", "growth extension not retained in Morph Core")
+    for field, target in (("care_counts", "care_counts"), ("elemental_mastery_q16", "elemental_mastery_q16")):
+        before, after = old.get(field, {}), new.get(field, {})
+        for key, value in after.items():
+            if key not in before or before[key] != value:
+                core_key = key.lower() if field == "elemental_mastery_q16" else key
+                if life[target].get(core_key, -1) < value:
+                    raise TransferError("LIFE_REGRESSION", f"{field}.{key} not retained in Morph Core")
+    if old.get("founder_encounters") != new.get("founder_encounters") and "founder_encounters" in new:
+        if life["relationship_counts"].get("founder_encounters", -1) < new["founder_encounters"]:
+            raise TransferError("LIFE_REGRESSION", "founder encounters not retained in Morph Core")
+
 @dataclass
 class MorphTransferLedger:
     data: dict[str, Any]
@@ -293,15 +516,27 @@ class MorphTransferLedger:
         if current:
             self._verify_identity(current, request)
             old_snapshot, new_snapshot = current["snapshot"], request["snapshot"]
+            if current.get("engine_version") == ESPHOME_ENGINE_VERSION:
+                if request["engine_version"] != ESPHOME_ENGINE_VERSION:
+                    raise TransferError("ENGINE_EXTENSION_SUCCESSOR_UNPROVEN", "Frame engine changed without migration")
+                if old_snapshot["schema"] in {PORTABLE_LIFE_SCHEMA, MORPH_CORE_LIFE_SCHEMA} and new_snapshot["schema"] in {PORTABLE_LIFE_SCHEMA, MORPH_CORE_LIFE_SCHEMA}:
+                    _frame_extension_successor(old_snapshot["payload"]["engine_extension"],
+                                               new_snapshot["payload"]["engine_extension"],
+                                               current.get("founder_id"), current.get("engine_version"))
+                    _frame_extension_core_consistency(old_snapshot, new_snapshot)
             if old_snapshot["schema"] == MORPH_CORE_LIFE_SCHEMA and new_snapshot["schema"] != MORPH_CORE_LIFE_SCHEMA:
                 raise TransferError("LIFE_SCHEMA_DOWNGRADE", "Morph Core v3 cannot downgrade")
             if old_snapshot["schema"] != MORPH_CORE_LIFE_SCHEMA and new_snapshot["schema"] == MORPH_CORE_LIFE_SCHEMA:
                 raise TransferError("MORPH_CORE_MIGRATION_REQUIRED", "legacy life requires an attributable migration record")
             if old_snapshot["schema"] == MORPH_CORE_LIFE_SCHEMA and new_snapshot["schema"] == MORPH_CORE_LIFE_SCHEMA:
+                if (old_snapshot["payload"]["morph_core"].get("schema") == "serein.morph-nine-core.v1"
+                        and new_snapshot["payload"]["morph_core"].get("schema") != "serein.morph-nine-core.v1"):
+                    raise TransferError("LIFE_SCHEMA_DOWNGRADE", "nine-Core Morph state cannot downgrade")
                 try:
                     verify_successor(old_snapshot["payload"]["morph_core"], new_snapshot["payload"]["morph_core"])
                 except MorphCoreError as err:
                     raise TransferError(err.code, str(err)) from err
+        _reconcile_retained_chronicle(current, request["snapshot"])
         op = deepcopy(request)
         op.update({"state": "PREPARED", "snapshot_digest": digest,
                    "request_fingerprint": fingerprint, "authority": request["source_frame"],
@@ -310,7 +545,32 @@ class MorphTransferLedger:
         return self.status(transfer_id)
 
     def commit_inbound(self, transfer_id: str, snapshot_digest: str, now: datetime) -> dict[str, Any]:
+        staged = MorphTransferLedger(deepcopy(self.data))
+        try:
+            result = staged._commit_inbound_staged(transfer_id, snapshot_digest, now)
+        except TransferError as err:
+            # Preserve the donor's intentional expired-operation status update;
+            # no alignment, Morph or other operation is published on failure.
+            original = self.data.get("operations", {}).get(transfer_id)
+            checked = staged.data.get("operations", {}).get(transfer_id)
+            if (err.code == "EXPIRED" and original and checked and
+                    original.get("state") == "PREPARED" and checked.get("state") == "EXPIRED"):
+                original["state"] = "EXPIRED"
+            raise
+        self.data.clear()
+        self.data.update(staged.data)
+        return result
+
+    def _commit_inbound_staged(self, transfer_id: str, snapshot_digest: str, now: datetime) -> dict[str, Any]:
         op = self._op(transfer_id)
+        fields = {"schema", "transfer_id", "morph_id", "founder_id", "device_birth_lineage",
+                  "source_frame", "target_frame", "generation", "predecessor_generation",
+                  "created_at", "expires_at", "engine_version", "genome", "genome_sha256", "snapshot"}
+        retained = {field: op.get(field) for field in fields}
+        if (retained["transfer_id"] != transfer_id or
+            sha256_json(retained) != op.get("request_fingerprint") or
+            validate_snapshot(op["snapshot"]) != op.get("snapshot_digest")):
+            raise TransferError("REPLAY_CONFLICT", "retained inbound request changed")
         if op["snapshot_digest"] != snapshot_digest:
             raise TransferError("DIGEST_MISMATCH", "commit digest differs")
         if op["state"] == "ACTIVE_HAOS":
@@ -327,22 +587,54 @@ class MorphTransferLedger:
             if current["generation"] != op["predecessor_generation"]:
                 raise TransferError("GENERATION_CONFLICT", "predecessor changed before commit")
             self._verify_identity(current, op)
+            old_snapshot, new_snapshot = current["snapshot"], op["snapshot"]
+            if current.get("engine_version") == ESPHOME_ENGINE_VERSION:
+                if op["engine_version"] != ESPHOME_ENGINE_VERSION:
+                    raise TransferError("ENGINE_EXTENSION_SUCCESSOR_UNPROVEN", "Frame engine changed without migration")
+                if old_snapshot["schema"] in {PORTABLE_LIFE_SCHEMA, MORPH_CORE_LIFE_SCHEMA} and new_snapshot["schema"] in {PORTABLE_LIFE_SCHEMA, MORPH_CORE_LIFE_SCHEMA}:
+                    _frame_extension_successor(old_snapshot["payload"]["engine_extension"],
+                                               new_snapshot["payload"]["engine_extension"],
+                                               current.get("founder_id"), current.get("engine_version"))
+                    _frame_extension_core_consistency(old_snapshot, new_snapshot)
+            if old_snapshot["schema"] == MORPH_CORE_LIFE_SCHEMA and new_snapshot["schema"] != MORPH_CORE_LIFE_SCHEMA:
+                raise TransferError("LIFE_SCHEMA_DOWNGRADE", "Morph Core v3 cannot downgrade")
+            if old_snapshot["schema"] != MORPH_CORE_LIFE_SCHEMA and new_snapshot["schema"] == MORPH_CORE_LIFE_SCHEMA:
+                raise TransferError("MORPH_CORE_MIGRATION_REQUIRED", "legacy life requires an attributable migration record")
+            if old_snapshot["schema"] == MORPH_CORE_LIFE_SCHEMA:
+                if (old_snapshot["payload"]["morph_core"].get("schema") == "serein.morph-nine-core.v1"
+                        and new_snapshot["payload"]["morph_core"].get("schema") != "serein.morph-nine-core.v1"):
+                    raise TransferError("LIFE_SCHEMA_DOWNGRADE", "nine-Core Morph state cannot downgrade")
+                try:
+                    verify_successor(old_snapshot["payload"]["morph_core"], new_snapshot["payload"]["morph_core"])
+                except MorphCoreError as err:
+                    raise TransferError(err.code, str(err)) from err
         elif op["predecessor_generation"] != 0:
             raise TransferError("GENERATION_CONFLICT", "first admitted generation must succeed zero")
+        retained_snapshot, retained_habitat = _reconcile_retained_chronicle(current, op["snapshot"])
+        # Preserve opaque owner metadata without reinterpreting it; the explicit
+        # transfer fields below remain the only source of custody authority.
+        retained_metadata = deepcopy(current) if current is not None else {}
         self.data["morphs"][op["morph_id"]] = {
+            **retained_metadata,
             "morph_id": op["morph_id"], "founder_id": op["founder_id"],
             "device_birth_lineage": op["device_birth_lineage"], "generation": op["generation"],
             "authority": "HAOS", "engine_state": "ACTIVE_DEFERRED_TICK",
-            "engine_version": op["engine_version"], "snapshot": deepcopy(op["snapshot"]),
+            "engine_version": op["engine_version"], "snapshot": retained_snapshot,
             "genome": op["genome"], "genome_sha256": op["genome_sha256"],
-            "snapshot_digest": op["snapshot_digest"], "source_frame": op["source_frame"],
+            "snapshot_digest": validate_snapshot(retained_snapshot), "source_frame": op["source_frame"],
             "committed_at": now.astimezone(UTC).isoformat().replace("+00:00", "Z")}
         morph = self.data["morphs"][op["morph_id"]]
+        if retained_habitat is not None:
+            morph["habitat"] = retained_habitat
+        if current is not None and "presentation" in current:
+            morph["presentation"] = deepcopy(current["presentation"])
         core = morph["snapshot"].get("payload", {}).get("morph_core")
         if (morph["snapshot"]["schema"] == MORPH_CORE_LIFE_SCHEMA
                 and isinstance(core, dict) and core.get("schema") == "serein.morph-core.v1"
                 and morph["morph_id"] != FIRST_WHOLE_MORPH_ID):
             alignment_id = "auto-nine-core:" + hashlib.sha256(transfer_id.encode()).hexdigest()[:24]
+            if alignment_id in self.data["operations"]:
+                raise TransferError("REPLAY_CONFLICT", "alignment operation id already exists")
             predecessor_snapshot = deepcopy(morph["snapshot"])
             observed_at = now.astimezone(UTC).isoformat().replace("+00:00", "Z")
             try:
@@ -743,6 +1035,7 @@ class MorphTransferLedger:
         if not hmac.compare_digest(str(request["expected_snapshot_digest"]), morph["snapshot_digest"]):
             raise TransferError("SNAPSHOT_CONFLICT", "expected snapshot digest does not match")
         validate_snapshot(morph["snapshot"])
+        _reconcile_retained_chronicle(morph, morph["snapshot"])
         predecessor_digest = morph["snapshot_digest"]
         if morph["snapshot"]["schema"] == MORPH_CORE_LIFE_SCHEMA:
             set_core_authority(morph["snapshot"]["payload"]["morph_core"], "FROZEN")
@@ -886,24 +1179,28 @@ class MorphTransferLedger:
             raise TransferError("INVALID_STATE", "host lease cannot be revoked")
         return self.status(lease_id, include_snapshot=True)
 
-    def prepare_host_return(self, request: dict[str, Any], now: datetime) -> dict[str, Any]:
+    def prepare_host_return(self, request: dict[str, Any], now: datetime, *, creation_time_policy=None) -> dict[str, Any]:
         """Stage a leased Morph successor without rewriting immutable birth lineage."""
         fields = {"schema", "lease_id", "transfer_id", "morph_id", "source_frame",
                   "generation", "predecessor_generation", "created_at", "expires_at", "snapshot"}
         _exact(request, fields, "host return request")
         if request["schema"] != HOST_RETURN_SCHEMA:
             raise TransferError("INVALID_SCHEMA", "host return schema is not admitted")
-        lease = self._op(str(request["lease_id"]))
-        if (lease.get("operation_kind") != "HOST_LEASE"
-                or lease.get("state") not in {"ACTIVE_MOBILE", "LEASE_STALE", "REVOCATION_REQUESTED"}):
-            raise TransferError("INVALID_STATE", "host lease is not returnable")
         transfer_id = str(request["transfer_id"])
         fingerprint = sha256_json(request)
         existing = self.data["operations"].get(transfer_id)
         if existing:
-            if existing.get("request_fingerprint") != fingerprint:
+            if (existing.get("operation_kind") != "HOST_RETURN"
+                    or existing.get("request_fingerprint") != fingerprint):
                 raise TransferError("REPLAY_CONFLICT", "host return id payload changed")
+            retained = {field: existing.get(field) for field in fields}
+            if (retained != request or validate_snapshot(existing["snapshot"]) != existing.get("snapshot_digest")):
+                raise TransferError("REPLAY_CONFLICT", "retained host return differs from the original request")
             return self.status(transfer_id, include_snapshot=True)
+        lease = self._op(str(request["lease_id"]))
+        if (lease.get("operation_kind") != "HOST_LEASE"
+                or lease.get("state") not in {"ACTIVE_MOBILE", "LEASE_STALE", "REVOCATION_REQUESTED"}):
+            raise TransferError("INVALID_STATE", "host lease is not returnable")
         morph = self.data["morphs"].get(str(request["morph_id"]))
         if not morph or morph["authority"] != request["source_frame"]:
             raise TransferError("AUTHORITY_CONFLICT", "mobile Frame is not active authority")
@@ -915,15 +1212,39 @@ class MorphTransferLedger:
                 or request["generation"] != morph["generation"] + 1):
             raise TransferError("GENERATION_CONFLICT", "host return must be the immediate successor")
         created, expires = _parse_time(request["created_at"]), _parse_time(request["expires_at"])
+        # Default is a conservative hold, not a canonical skew tolerance.
+        if not _host_return_time_allowed(created, now.astimezone(UTC), creation_time_policy):
+            raise TransferError("INVALID_TIME", "host return creation is in the future")
         if expires <= now.astimezone(UTC) or expires <= created:
             raise TransferError("EXPIRED", "host return offer expired")
         digest = validate_snapshot(request["snapshot"])
-        if request["snapshot"]["schema"] == MORPH_CORE_LIFE_SCHEMA:
-            identity = core_identity(request["snapshot"]["payload"]["morph_core"])
-            current_identity = core_identity(morph["snapshot"]["payload"]["morph_core"])
-            for field in ("morph_id", "founder_lineage", "device_birth_lineage", "genome_version"):
-                if identity.get(field) != current_identity.get(field):
-                    raise TransferError("IDENTITY_CONFLICT", f"immutable {field} changed")
+        previous = morph["snapshot"]
+        previous_digest = validate_snapshot(previous)
+        if (not hmac.compare_digest(previous_digest, str(morph["snapshot_digest"]))
+                or not hmac.compare_digest(previous_digest, str(lease["snapshot_digest"]))):
+            raise TransferError("LEASE_CHECKPOINT_CONFLICT", "leased predecessor snapshot changed")
+        successor = request["snapshot"]
+        if previous["schema"] in {PORTABLE_LIFE_SCHEMA, MORPH_CORE_LIFE_SCHEMA}:
+            _frame_extension_successor(previous["payload"]["engine_extension"],
+                                       successor.get("payload", {}).get("engine_extension"),
+                                       morph.get("founder_id"), morph.get("engine_version"))
+            _frame_extension_core_consistency(previous, successor)
+
+        if previous["schema"] == MORPH_CORE_LIFE_SCHEMA and successor["schema"] != MORPH_CORE_LIFE_SCHEMA:
+            raise TransferError("LIFE_SCHEMA_DOWNGRADE", "Morph Core v3 cannot downgrade")
+        if previous["schema"] != MORPH_CORE_LIFE_SCHEMA and successor["schema"] == MORPH_CORE_LIFE_SCHEMA:
+            raise TransferError("MORPH_CORE_MIGRATION_REQUIRED", "legacy life requires an attributable migration record")
+        if previous["schema"] == MORPH_CORE_LIFE_SCHEMA:
+            old_core = previous["payload"]["morph_core"]
+            new_core = successor["payload"]["morph_core"]
+            if (old_core.get("schema") == "serein.morph-nine-core.v1"
+                    and new_core.get("schema") != "serein.morph-nine-core.v1"):
+                raise TransferError("LIFE_SCHEMA_DOWNGRADE", "nine-Core Morph state cannot downgrade")
+            try:
+                verify_successor(old_core, new_core)
+            except MorphCoreError as err:
+                raise TransferError(err.code, str(err)) from err
+        _reconcile_retained_chronicle(morph, successor, merge_host_suffix=True)
         op = deepcopy(request)
         op.update({"operation_kind": "HOST_RETURN", "state": "HOST_RETURN_PREPARED",
                    "authority": request["source_frame"], "snapshot_digest": digest,
@@ -933,31 +1254,84 @@ class MorphTransferLedger:
         self.data["operations"][transfer_id] = op
         return self.status(transfer_id, include_snapshot=True)
 
-    def commit_host_return(self, transfer_id: str, snapshot_digest: str, now: datetime) -> dict[str, Any]:
+    def commit_host_return(self, transfer_id: str, snapshot_digest: str, now: datetime, *, creation_time_policy=None) -> dict[str, Any]:
         op = self._op(transfer_id)
-        if op.get("operation_kind") != "HOST_RETURN" or op.get("state") != "HOST_RETURN_PREPARED":
-            raise TransferError("INVALID_STATE", "host return is not prepared")
-        if not hmac.compare_digest(op["snapshot_digest"], snapshot_digest):
+        if op.get("operation_kind") != "HOST_RETURN":
+            raise TransferError("INVALID_STATE", "operation is not a host return")
+        if not isinstance(snapshot_digest, str) or not hmac.compare_digest(op["snapshot_digest"], snapshot_digest):
             raise TransferError("DIGEST_MISMATCH", "host return snapshot digest differs")
-        if _parse_time(op["expires_at"]) <= now.astimezone(UTC):
+        fields = {"schema", "lease_id", "transfer_id", "morph_id", "source_frame",
+                  "generation", "predecessor_generation", "created_at", "expires_at", "snapshot"}
+        retained = {field: op.get(field) for field in fields}
+        if (retained["transfer_id"] != transfer_id
+                or sha256_json(retained) != op.get("request_fingerprint")
+                or validate_snapshot(op["snapshot"]) != op.get("snapshot_digest")):
+            raise TransferError("REPLAY_CONFLICT", "retained host return changed")
+        # Preserve the prepared digest for exact idempotent retries, even after
+        # normalization changes the current durable Morph snapshot digest.
+        if op.get("state") == "ACTIVE_HAOS":
+            return self.status(transfer_id, include_snapshot=True)
+        if op.get("state") != "HOST_RETURN_PREPARED":
+            raise TransferError("INVALID_STATE", "host return is not prepared")
+        current_time = now.astimezone(UTC)
+        if (not _host_return_time_allowed(_parse_time(op["created_at"]), current_time, creation_time_policy)
+                or not _host_return_time_allowed(_parse_time(op["prepared_at"]), current_time, creation_time_policy)):
+            raise TransferError("INVALID_TIME", "host return creation or prepare is in the future")
+        if _parse_time(op["expires_at"]) <= current_time:
             raise TransferError("EXPIRED", "host return offer expired")
         lease = self._op(str(op["lease_id"]))
         morph = self.data["morphs"].get(op["morph_id"])
-        if (lease.get("state") not in {"ACTIVE_MOBILE", "LEASE_STALE", "REVOCATION_REQUESTED"}
+        if (lease.get("operation_kind") != "HOST_LEASE"
+                or lease.get("state") not in {"ACTIVE_MOBILE", "LEASE_STALE", "REVOCATION_REQUESTED"}
+                or lease.get("morph_id") != op["morph_id"]
+                or lease.get("target_frame") != op["source_frame"]
                 or not morph or morph["authority"] != op["source_frame"]
                 or morph["generation"] != op["predecessor_generation"]):
             raise TransferError("HOST_RETURN_CONFLICT", "lease or Morph changed before return commit")
-        morph["generation"] = op["generation"]
-        morph["snapshot"] = deepcopy(op["snapshot"])
-        morph["snapshot_digest"] = op["snapshot_digest"]
-        morph["authority"], morph["engine_state"] = "HAOS", "ACTIVE_DEFERRED_TICK"
-        if morph["snapshot"]["schema"] == MORPH_CORE_LIFE_SCHEMA:
-            set_core_authority(morph["snapshot"]["payload"]["morph_core"], "HAOS_ACTIVE")
-            refresh_snapshot(morph)
+        previous = morph["snapshot"]
+        previous_digest = validate_snapshot(previous)
+        if (not hmac.compare_digest(previous_digest, str(morph["snapshot_digest"]))
+                or not hmac.compare_digest(previous_digest, str(lease["snapshot_digest"]))):
+            raise TransferError("LEASE_CHECKPOINT_CONFLICT", "leased predecessor snapshot changed")
+        if not hmac.compare_digest(validate_snapshot(op["snapshot"]), snapshot_digest):
+            raise TransferError("DIGEST_MISMATCH", "prepared snapshot changed")
+        successor = op["snapshot"]
+        if previous["schema"] in {PORTABLE_LIFE_SCHEMA, MORPH_CORE_LIFE_SCHEMA}:
+            _frame_extension_successor(previous["payload"]["engine_extension"],
+                                       successor.get("payload", {}).get("engine_extension"),
+                                       morph.get("founder_id"), morph.get("engine_version"))
+            _frame_extension_core_consistency(previous, successor)
+
+        if previous["schema"] == MORPH_CORE_LIFE_SCHEMA and successor["schema"] != MORPH_CORE_LIFE_SCHEMA:
+            raise TransferError("LIFE_SCHEMA_DOWNGRADE", "Morph Core v3 cannot downgrade")
+        if previous["schema"] != MORPH_CORE_LIFE_SCHEMA and successor["schema"] == MORPH_CORE_LIFE_SCHEMA:
+            raise TransferError("MORPH_CORE_MIGRATION_REQUIRED", "legacy life requires an attributable migration record")
+        if previous["schema"] == MORPH_CORE_LIFE_SCHEMA:
+            old_core = previous["payload"]["morph_core"]
+            new_core = successor["payload"]["morph_core"]
+            if (old_core.get("schema") == "serein.morph-nine-core.v1"
+                    and new_core.get("schema") != "serein.morph-nine-core.v1"):
+                raise TransferError("LIFE_SCHEMA_DOWNGRADE", "nine-Core Morph state cannot downgrade")
+            try:
+                verify_successor(old_core, new_core)
+            except MorphCoreError as err:
+                raise TransferError(err.code, str(err)) from err
+        # Prepare and validate the complete normalized snapshot before touching
+        # live ledger records, so size/schema failure cannot partially commit.
+        normalized, retained_habitat = _reconcile_retained_chronicle(morph, successor, merge_host_suffix=True)
+        if normalized["schema"] == MORPH_CORE_LIFE_SCHEMA:
+            set_core_authority(normalized["payload"]["morph_core"], "HAOS_ACTIVE")
+            normalized["sha256"] = sha256_json(normalized["payload"])
+        current_digest = validate_snapshot(normalized)
         completed = now.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        if retained_habitat is not None:
+            morph["habitat"] = retained_habitat
+        morph["generation"] = op["generation"]
+        morph["snapshot"] = normalized
+        morph["snapshot_digest"] = current_digest
+        morph["authority"], morph["engine_state"] = "HAOS", "ACTIVE_DEFERRED_TICK"
         op["state"], op["authority"] = "ACTIVE_HAOS", "HAOS"
         op["committed_at"] = completed
-        op["snapshot_digest"] = morph["snapshot_digest"]
         lease["state"], lease["authority"] = "LEASE_CLOSED", "HAOS"
         lease["revocation_state"], lease["closed_by_transfer_id"] = "COMPLETE", transfer_id
         lease["closed_at"] = completed
@@ -981,6 +1355,8 @@ class MorphTransferLedger:
             raise TransferError("WRONG_LINEAGE", "return target is not original Android frame")
         if _parse_time(request["expires_at"]) <= now.astimezone(UTC):
             raise TransferError("EXPIRED", "return offer expired")
+        # Validate the owner archive before freezing or serializing an offer.
+        _reconcile_retained_chronicle(morph, morph["snapshot"])
         # Freeze the portable v3 authority state before serializing the exact
         # Android offer.  HAOS retains this recovery checkpoint until commit.
         if morph["snapshot"]["schema"] == MORPH_CORE_LIFE_SCHEMA:
@@ -1000,6 +1376,12 @@ class MorphTransferLedger:
 
     def commit_return(self, return_id: str, snapshot_digest: str, now: datetime) -> dict[str, Any]:
         op = self._op(return_id)
+        fields = {"schema", "return_id", "morph_id", "target_frame", "expires_at"}
+        retained = {field: op.get(field) for field in fields}
+        if (retained["return_id"] != return_id
+                or sha256_json(retained) != op.get("request_fingerprint")
+                or validate_snapshot(op["snapshot"]) != op.get("snapshot_digest")):
+            raise TransferError("REPLAY_CONFLICT", "retained return request or checkpoint changed")
         if op["snapshot_digest"] != snapshot_digest:
             raise TransferError("DIGEST_MISMATCH", "return commit digest differs")
         if op["state"] == "RETURNED_ANDROID":
@@ -1013,6 +1395,11 @@ class MorphTransferLedger:
             raise TransferError("AUTHORITY_CONFLICT", "HAOS return freeze was lost")
         if morph["generation"] != op["generation"] or morph["snapshot_digest"] != op["snapshot_digest"]:
             raise TransferError("RETURN_CHECKPOINT_CONFLICT", "HAOS return checkpoint changed")
+        if op["target_frame"] != morph["source_frame"]:
+            raise TransferError("WRONG_LINEAGE", "return target is not the retained source Frame")
+        # Recheck the actual retained checkpoint and archive at commit, not only
+        # at prepare. No custody assignment occurs until these checks pass.
+        _reconcile_retained_chronicle(morph, op["snapshot"])
         morph["authority"], morph["engine_state"] = op["target_frame"], "REMOTE_ACTIVE"
         op["state"], op["authority"] = "RETURNED_ANDROID", op["target_frame"]
         op["committed_at"] = now.astimezone(UTC).isoformat().replace("+00:00", "Z")
