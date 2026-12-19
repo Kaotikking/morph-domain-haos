@@ -16,7 +16,7 @@ from ..morph_sdk.transfer import (MorphTransferLedger, TransferError,
                                   sha256_json)
 from ..morph_sdk.morph_core import validate_morph_core, verify_successor
 from ..morph_sdk.ump_world import choose_horizon_activity
-from ...sern import SernEnvelopeError, validate_envelope
+from ...sern import SernStateError, validate_sern_state
 from .habitat import (HABITAT_SCHEMA, _habitat, care_for_morph,
                       interact_world_object)
 from .world_objects import elemental_rest_scene
@@ -70,15 +70,12 @@ def reduce_local_event(ledger: MorphTransferLedger, event: dict[str, Any],
     if type(event["generation"]) is not int or not isinstance(event["payload"], dict):
         raise TransferError("INVALID_EVENT", "event generation or payload is invalid")
     try:
-        envelope = validate_envelope(sern_packet)
-    except SernEnvelopeError as err:
+        state_packet = validate_sern_state(sern_packet)
+    except SernStateError as err:
         raise TransferError(err.code, str(err)) from err
-    transport = envelope.cores["transport"]
-    if (envelope.message_type != "EVENT" or envelope.message_id != event["ticket"]
-            or envelope.morph_id != event["morph_id"] or envelope.generation != event["generation"]
-            or not isinstance(transport, dict)
-            or transport != {"ticket": event["ticket"], "event_sha256": sha256_json(event)}):
-        raise TransferError("SERN_EVENT_MISMATCH", "SERN control packet does not bind the event")
+    packet_core = state_packet.sdk_state()
+    if packet_core["root"]["identity"]["morph_id"] != event["morph_id"]:
+        raise TransferError("SERN_EVENT_MISMATCH", "whole SERN state selects a different Morph")
     key = (event["event_class"], event["action"])
     required = REQUIRED.get(key)
     if required is None:
@@ -93,6 +90,8 @@ def reduce_local_event(ledger: MorphTransferLedger, event: dict[str, Any],
         previous = cards[ticket]
         if previous["request_sha256"] != fingerprint:
             raise TransferError("REPLAY_CONFLICT", "ticket was reused with changed content")
+        if previous.get("sern_digest") != state_packet.packet.sha256:
+            raise TransferError("REPLAY_CONFLICT", "ticket was reused with changed whole SERN state")
         if previous["state"] != "COMMITTED":
             raise TransferError("REPLAY_CONFLICT", "failed ticket cannot be reused")
         return deepcopy(previous)
@@ -101,6 +100,10 @@ def reduce_local_event(ledger: MorphTransferLedger, event: dict[str, Any],
     morph = ledger.data["morphs"].get(event["morph_id"])
     if morph is None or morph.get("authority") != "HAOS" or morph["generation"] != event["generation"]:
         raise TransferError("AUTHORITY_CONFLICT", "Morph custody/generation differs")
+    if morph.get("morph_id") != event["morph_id"]:
+        raise TransferError("SERN_EVENT_MISMATCH", "ledger key and retained Morph identity differ")
+    if packet_core != validate_morph_core(morph["snapshot"]["payload"]["morph_core"]):
+        raise TransferError("SERN_PREDECESSOR_MISMATCH", "whole SERN state differs from the exact owner checkpoint")
     if morph["snapshot_digest"] != event["expected_snapshot_digest"]:
         raise TransferError("STALE_PREDECESSOR", "event predecessor digest differs")
     if _habitat(morph, now)["place"] != event["place"]:
@@ -161,7 +164,7 @@ def reduce_local_event(ledger: MorphTransferLedger, event: dict[str, Any],
     card = {"ticket": ticket, "state": "COMMITTED", "request_sha256": fingerprint,
             "morph_id": event["morph_id"], "event_class": event["event_class"],
             "action": event["action"], "place": event["place"],
-            "ump": ump, "sern_digest": envelope.digest,
+            "ump": ump, "sern_digest": state_packet.packet.sha256,
             "before_digest": before_morph["snapshot_digest"],
             "after_digest": target["snapshot_digest"], "receipts": receipts,
             "custody_changed": False}

@@ -217,3 +217,4 @@ async def async_setup_native_entities(
 
     await registry.async_register_platform("sensor", async_add_entities, factory)
 
+

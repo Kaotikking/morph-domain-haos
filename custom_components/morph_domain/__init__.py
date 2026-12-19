@@ -20,6 +20,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if legacy_engine_enabled(hass):
         # Two active life engines may never share or fork Morph authority.
         return False
+    from .frame_bindings import apply_frame_bindings
+    apply_frame_bindings(entry.options.get("frame_bindings", {}))
     await async_setup_morph_transfer(hass)
     await async_setup_morph_habitat(hass)
     native = MorphNativeRegistry(hass, entry)
@@ -36,6 +38,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload entities and periodic work; durable Morph state remains stored."""
+    from .frame_owner_services import async_unregister_frame_owner_services
+    await async_unregister_frame_owner_services(hass,hass.data.get(DATA_KEY))
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if not unloaded:
         return False
@@ -50,4 +54,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.services.async_remove(DOMAIN, "morph_care")
     hass.data.pop(DATA_KEY, None)
     return True
+
 

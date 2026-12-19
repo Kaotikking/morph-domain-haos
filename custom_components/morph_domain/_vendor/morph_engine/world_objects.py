@@ -154,3 +154,4 @@ def interact(histories: dict[str, dict[str, Any]], *, event_id: str, place: str,
             history["preferences"].append(object_id)
     return {"event_id": event_id, "result": "ACCEPTED", "credited": morph_ids}
 
+

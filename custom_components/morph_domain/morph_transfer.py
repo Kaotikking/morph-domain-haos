@@ -9,114 +9,72 @@ import json
 import uuid
 from time import perf_counter
 from typing import Any
+from aiohttp import web
 
 import voluptuous as vol
 from homeassistant.components.http import HomeAssistantView
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, SupportsResponse
 from homeassistant.helpers.storage import Store
 
 from ._vendor.morph_sdk.transfer import *
 from ._vendor.morph_sdk.transfer import _exact
 from .http_policy import action_is_read, admin_authorized, durable_write_required
 from .runtime_metrics import MorphRuntimeMetrics
+from .morph_native_write import write_prepared_native_snapshot
+from .morph_native_recall import read_frozen_frame_snapshot, validate_frame_successor
+from .frame_owner_projection import project_frame_owner
+from .morph_window_sern import emit_native_window,write_native_window
+from .frame_native_admin_guard import FrameNativeAdminGuard, GUARD_DATA_KEY
+from .frame_provider_lifetime import owned_frame_operation,require_provider_current
 
 # Kept explicit for migration auditing and package-contract readback.
 STORE_KEY = "morph_domain.transfer"
 LEGACY_STORE_KEY = "serein_gateway.morph_transfer"
 
-FRAME_CONTRACTS = {
-    "esp32-frame:v1:pet-frame-sentinel": {
-        "window_service": "pet_frame_v12_morph_window_update",
-        "request_service": "pet_frame_v12_morph_transfer_request_return",
-        "import_service": "pet_frame_v12_morph_transfer_import_return",
-        "resume_service": "pet_frame_v12_morph_transfer_resume",
-        "freeze_service": "pet_frame_v12_morph_transfer_freeze",
-        "state_entity": "sensor.pet_frame_v12_6_0_earth_form_sentinel_sentinel_morph_transfer_state",
-        "request_entity": "sensor.pet_frame_v12_6_1_wifi_recovery_sentinel_sentinel_morph_return_request",
-        "portable_core_entity": "sensor.pet_frame_v12_6_0_earth_form_sentinel_sentinel_morph_portable_core",
-        "engine_extension_entity": "sensor.pet_frame_v12_6_0_earth_form_sentinel_sentinel_morph_engine_extension",
-        "core_contract_entity": "sensor.pet_frame_v12_6_0_earth_form_sentinel_sentinel_morph_core_contract",
-    },
-}
+FRAME_CONTRACTS = {}  # Native config-entry options; no installation defaults.
 
 
-def _compact_state(text: str) -> dict[str, Any]:
-    if not isinstance(text, str) or not text.startswith("v1|"):
-        raise TransferError("FRAME_STATE_INVALID", "frame compact state is not admitted v1")
-    result: dict[str, Any] = {}
-    for part in text.split("|")[1:]:
-        if "=" not in part:
-            raise TransferError("FRAME_STATE_INVALID", "frame compact state is malformed")
-        key, value = part.split("=", 1)
-        result[key] = int(value) if value.isdigit() else value
-    return result
+def require_complete_frame_transport(hass, contract, *, returning):
+    """Do not freeze or request a return through the installed legacy reflex."""
+    keys=["native_read_service","freeze_service","native_state_service"]
+    if returning:keys.extend(["request_service","prepare_import_service","fragment_import_service","import_service","resume_service","owner_refresh_service","owner_ingest_service","owner_read_service","owner_revoke_service"])
+    if any(not contract.get(key) or not hass.services.has_service("esphome",contract[key]) for key in keys):
+        raise TransferError("FRAME_NATIVE_UPGRADE_REQUIRED","complete canonical SERN native actions are not registered; no device action issued")
+    if hass.services.supports_response("esphome",contract["native_read_service"])!=SupportsResponse.ONLY:
+        raise TransferError("FRAME_NATIVE_UPGRADE_REQUIRED","whole-state native read response contract differs; no device action issued")
+    for key in (["native_state_service","owner_read_service","owner_refresh_service"] if returning else ["native_state_service"]):
+        if hass.services.supports_response("esphome",contract[key])!=SupportsResponse.ONLY:
+            raise TransferError("FRAME_NATIVE_UPGRADE_REQUIRED","exact native response contract differs; no device action issued")
+    guard=hass.data.get(GUARD_DATA_KEY)
+    if not isinstance(guard,FrameNativeAdminGuard) or guard.hass is not hass or any(not guard.protected(contract[key]) for key in keys):
+        raise TransferError("FRAME_OWNER_BOUNDARY_UNAVAILABLE","native Frame admin boundary is not current; no device action issued")
+
+
+def canonical_window_service(hass,service):
+    """Exact protected native argument contract; never invoke legacy Window."""
+    guard=hass.data.get(GUARD_DATA_KEY)
+    if not isinstance(guard,FrameNativeAdminGuard) or guard.hass is not hass or not guard.protected(service):
+        return None
+    entry=hass.services.async_services_for_domain("esphome").get(service)
+    schema=getattr(getattr(entry,"schema",None),"schema",None)
+    if type(schema) is not dict:return None
+    names={key.schema if isinstance(key,vol.Marker) else key for key in schema}
+    return entry if names=={"whole_digest","data"} else None
 
 
 def build_frame_recall_offer(morph: dict[str, Any], transfer_id: str,
-                             portable_text: str, extension_text: str,
-                             contract_text: str, now: datetime) -> dict[str, Any]:
-    """Build the exact next-generation offer from a frozen admitted frame."""
-    portable = _compact_state(portable_text)
-    extension = _compact_state(extension_text)
-    contract = _compact_state(contract_text)
-    required_portable = {"saved", "behavior", "arousal", "security", "curiosity", "social",
-                         "fatigue", "food", "water", "play", "rest", "attention"}
-    required_extension = {"birth", "feed_count", "water_count", "play_count", "rest_count",
-                          "development", "earth", "growth", "stage", "world", "seen", "encounters"}
-    if not required_portable <= portable.keys() or not required_extension <= extension.keys():
-        raise TransferError("FRAME_STATE_INCOMPLETE", "frame did not publish the complete portable life state")
-    snapshot = deepcopy(morph["snapshot"])
-    payload = snapshot["payload"]
-    for target, source in {
-        "saved_epoch_seconds": "saved", "behavior": "behavior", "arousal_q8": "arousal",
-        "security_q8": "security", "curiosity_q8": "curiosity", "social_q8": "social",
-        "fatigue_q8": "fatigue", "food_q8": "food", "water_q8": "water",
-        "play_q8": "play", "rest_q8": "rest", "attention_q8": "attention",
-    }.items():
-        payload[target] = portable[source]
-    ext_payload = payload["engine_extension"]["payload"]
-    ext_payload["birth_epoch"] = extension["birth"]
-    ext_payload["care_counts"] = {"feed": extension["feed_count"], "water": extension["water_count"],
-                                  "play": extension["play_count"], "rest": extension["rest_count"]}
-    ext_payload["development_q8"] = max(int(ext_payload.get("development_q8", 0)), extension["development"])
-    mastery = ext_payload.setdefault("elemental_mastery_q16", {})
-    mastery["EARTH"] = max(int(mastery.get("EARTH", 0)), extension["earth"])
-    ext_payload["growth_q16"] = max(int(ext_payload.get("growth_q16", 0)), extension["growth"])
-    ext_payload["expression_stage"] = max(int(ext_payload.get("expression_stage", 0)), extension["stage"])
-    ext_payload["world_location"] = extension["world"]
-    ext_payload["founder_seen_mask"] = extension["seen"]
-    ext_payload["founder_encounters"] = max(int(ext_payload.get("founder_encounters", 0)), extension["encounters"])
-    payload["engine_extension"]["sha256"] = sha256_json(ext_payload)
-    core = payload.get("morph_core")
-    if not isinstance(core, dict):
-        raise TransferError("MORPH_CORE_REQUIRED", "frame recall requires the retained nine-core Morph snapshot")
-    needs = {"attention": portable["attention"], "energy": 255-portable["fatigue"],
-             "food": portable["food"], "play": portable["play"],
-             "rest": portable["rest"], "water": portable["water"]}
-    if core.get("schema") == "serein.morph-nine-core.v1":
-        core["cloud"].update({"active_frame": "haos-horizon", "authority": "HAOS_ACTIVE",
-                              "place": "HORIZON", "needs_q8": needs})
-        core["personality"]["mood"] = str(portable["behavior"]).lower()
-        life = core["memory"]["life"]
-    else:
-        core["state"].update({"active_frame": "haos-horizon", "authority": "HAOS_ACTIVE",
-                              "place": "HORIZON", "mood": str(portable["behavior"]).lower(),
-                              "needs_q8": needs})
-        life = core["life"]
-    life["care_counts"] = deepcopy(ext_payload["care_counts"])
-    life["growth_q16"] = max(int(life.get("growth_q16", 0)), extension["growth"])
-    life.setdefault("elemental_mastery_q16", {})["earth"] = mastery["EARTH"]
-    life.setdefault("relationship_counts", {})["founder_encounters"] = ext_payload["founder_encounters"]
-    life["journey_count"] = max(int(life.get("journey_count", 0)), int(contract.get("journeys", 0)))
-    snapshot["sha256"] = sha256_json(payload)
-    created = now.astimezone(UTC)
-    return {"schema": API_SCHEMA, "transfer_id": transfer_id, "morph_id": morph["morph_id"],
-            "founder_id": morph["founder_id"], "device_birth_lineage": morph["device_birth_lineage"],
-            "source_frame": morph["source_frame"], "target_frame": "HAOS",
-            "generation": int(morph["generation"])+1, "predecessor_generation": int(morph["generation"]),
-            "created_at": created.isoformat(), "expires_at": (created+timedelta(minutes=5)).isoformat(),
-            "engine_version": morph["engine_version"], "genome": morph["genome"],
-            "genome_sha256": morph["genome_sha256"], "snapshot": snapshot}
+                             snapshot: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Use the exact full frozen snapshot, never a scalar reconstruction."""
+    snapshot=deepcopy(snapshot)
+    validate_frame_successor(morph["snapshot"],snapshot,founder_id=morph["founder_id"],engine_version=morph["engine_version"])
+    created=now.astimezone(UTC)
+    return {"schema":API_SCHEMA,"transfer_id":transfer_id,"morph_id":morph["morph_id"],
+            "founder_id":morph["founder_id"],"device_birth_lineage":morph["device_birth_lineage"],
+            "source_frame":morph["source_frame"],"target_frame":"HAOS",
+            "generation":int(morph["generation"])+1,"predecessor_generation":int(morph["generation"]),
+            "created_at":created.isoformat(),"expires_at":(created+timedelta(minutes=5)).isoformat(),
+            "engine_version":morph["engine_version"],"genome":morph["genome"],
+            "genome_sha256":morph["genome_sha256"],"snapshot":snapshot}
 
 def reflex_notice_content(notice: dict[str, str]) -> tuple[str, str]:
     """Fail closed on unknown reflex kinds instead of sending a false diagnosis."""
@@ -143,7 +101,14 @@ class MorphTransferView(HomeAssistantView):
         try:
             body = await request.json()
             result = await manager.handle(action, body)
-            return self.json({"ok": True, "result": result})
+            if action in {"current-sern", "current-owner-sern"}:
+                if type(result) is not bytes:
+                    raise TransferError("INVALID_SERN_RESULT", "whole SERN bytes required")
+                return web.Response(body=result, content_type="application/json", headers={"Cache-Control": "no-store"})
+            response = self.json({"ok": True, "result": result})
+            if action == "current-sern-page":
+                response.headers["Cache-Control"] = "no-store"
+            return response
         except TransferError as err:
             return self.json({"ok": False, "error": {"code": err.code, "message": str(err)}}, status_code=409)
         except (json.JSONDecodeError, vol.Invalid, TypeError, ValueError):
@@ -170,18 +135,52 @@ class MorphTransferManager:
     def __init__(self, hass: HomeAssistant, ledger: MorphTransferLedger) -> None:
         from ._vendor.morph_engine.haos_runtime import build_haos_runtime
         self.hass = hass
+        self.frame_provider_current=lambda:False
         self.store = Store[dict[str, Any]](hass, STORE_VERSION, STORE_KEY, private=True, atomic_writes=True)
         self.ledger = ledger
         self.lock = asyncio.Lock()
         self.metrics = MorphRuntimeMetrics()
         self.domain_runtime = build_haos_runtime(store_loaded=True, ledger_data=ledger.data)
 
-    async def handle(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+    @owned_frame_operation
+    async def handle(self, action: str, body: dict[str, Any]) -> dict[str, Any] | bytes:
         started = perf_counter()
         from .migration import legacy_engine_enabled
         if action not in {"status", "evidence"} and legacy_engine_enabled(self.hass):
             raise TransferError("ENGINE_CONFLICT", "legacy Morph engine is active")
+        if action == "current-sern-page":
+            _exact(body, {"morph_id", "first_part", "packet_sha256"}, "current SERN native page request")
+            from .morph_native_pages import export_manager_current_page
+            result = await export_manager_current_page(self, body["morph_id"], body["first_part"], body["packet_sha256"])
+            self.metrics.record_storage_decision(performed=False)
+            self.metrics.record_api(started, read=True)
+            return result
+        if action == "current-sern":
+            _exact(body, {"morph_id"}, "current whole SERN request")
+            from .morph_manager_export import export_manager_current_morph
+            exported = await export_manager_current_morph(self, body["morph_id"])
+            self.metrics.record_storage_decision(performed=False)
+            self.metrics.record_api(started, read=True)
+            return exported.state.packet.raw
+        if action == "current-owner-sern":
+            # Observe the actual durable owner and an explicitly selected saved
+            # return operation. No reconciliation, persistence or grant issuance.
+            if set(body) not in ({"morph_id"}, {"morph_id", "return_id", "committed"}):
+                raise TransferError("INVALID_SCHEMA", "exact existing owner selection required")
+            if not isinstance(body["morph_id"],str) or not body["morph_id"]:
+                raise TransferError("INVALID_SCHEMA", "existing Morph identity required")
+            if "return_id" in body and (not isinstance(body["return_id"],str) or not body["return_id"] or type(body["committed"]) is not bool):
+                raise TransferError("INVALID_SCHEMA", "exact saved return selection required")
+            from .frame_existing_owner_state import observe_existing_owner,emit_existing_owner_state
+            async with self.lock:
+                require_provider_current(self)
+                selected=observe_existing_owner(self,body["morph_id"],return_id=body.get("return_id"),committed=body.get("committed",False))
+                exported=emit_existing_owner_state(selected)
+                self.metrics.record_storage_decision(performed=False)
+                self.metrics.record_api(started,read=True)
+                return exported.raw
         async with self.lock:
+            require_provider_current(self)
             now = datetime.now(UTC)
             candidate = MorphTransferLedger(deepcopy(self.ledger.data))
             # Reads observe the last durable state; only the scheduler or a
@@ -232,12 +231,15 @@ class MorphTransferManager:
             else: raise TransferError("NOT_FOUND", "unknown transfer action")
             write_required = durable_write_required("transfer", action, maintenance_changed)
             if write_required:
+                require_provider_current(self)
                 await self.store.async_save(candidate.data)
+                require_provider_current(self)
                 self.ledger = candidate
             self.metrics.record_storage_decision(performed=write_required)
             self.metrics.record_api(started, read=action_is_read("transfer", action))
             return result
 
+    @owned_frame_operation
     async def handle_habitat(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
         started = perf_counter()
         """Mutate/read habitat state under the same durable authority lock."""
@@ -259,6 +261,7 @@ class MorphTransferManager:
         from ._vendor.morph_sdk.gen1_origin import create_starter, hatch_starter, starter_status
 
         async with self.lock:
+            require_provider_current(self)
             now = datetime.now(UTC)
             candidate = MorphTransferLedger(deepcopy(self.ledger.data))
             # A habitat read must not advance time, expire an operation, or
@@ -292,10 +295,13 @@ class MorphTransferManager:
                 _exact(body, {"morph_id"}, "habitat status request")
                 result = habitat_status(candidate, str(body["morph_id"]), now)
             elif action == "window":
-                from ._vendor.morph_engine.morph_window import build_morph_window
                 _exact(body, {"morph_id"}, "Morph Window request")
-                status = habitat_status(candidate, str(body["morph_id"]), now)
-                result = build_morph_window(status, candidate.data["operations"], now)
+                morph_id=str(body["morph_id"])
+                status=habitat_status(candidate,morph_id,now)
+                selected=candidate.current_snapshot(morph_id)
+                state=emit_native_window(selected["snapshot"],status,candidate.data["operations"],now,
+                    current_source=lambda:self.lock.locked() and candidate.current_snapshot(morph_id)==selected)
+                result=json.loads(state.raw)
             elif action == "place":
                 result = place_morph(candidate, body, now)
                 changed = True
@@ -405,12 +411,15 @@ class MorphTransferManager:
             else:
                 raise TransferError("NOT_FOUND", "unknown habitat action")
             if changed:
+                require_provider_current(self)
                 await self.store.async_save(candidate.data)
+                require_provider_current(self)
                 self.ledger = candidate
             self.metrics.record_storage_decision(performed=changed)
             self.metrics.record_api(started, read=action_is_read("habitat", action))
             return result
 
+    @owned_frame_operation
     async def return_to_frame(self, body: dict[str, Any]) -> dict[str, Any]:
         """Run the destination-owned ESPHome return protocol as one resumable reflex."""
         _exact(body, {"schema", "morph_id", "target_frame"}, "frame return request")
@@ -422,7 +431,9 @@ class MorphTransferManager:
         if contract is None:
             raise TransferError("FRAME_REFLEX_UNPROVEN", "this frame has no admitted full-return contract")
 
+        require_complete_frame_transport(self.hass,contract,returning=True)
         async with self.lock:
+            require_provider_current(self)
             now = datetime.now(UTC)
             candidate = MorphTransferLedger(deepcopy(self.ledger.data))
             candidate.reconcile_expired(now)
@@ -435,11 +446,28 @@ class MorphTransferManager:
             if morph.get("authority") == "HAOS" and habitat.get("place") != "HORIZON":
                 raise TransferError("RETURN_REQUIRES_HORIZON", "only a HAOS-owned Morph in Horizon may return")
 
-            state = self.hass.states.get(contract["state_entity"])
-            if state is None or state.state in {"unknown", "unavailable"}:
-                raise TransferError("FRAME_UNAVAILABLE", "the destination frame state is unavailable")
-            frame_state = str(state.state)
-            if frame_state.startswith("FROZEN_FOR_HAOS"):
+            from .frame_native_return_state import read_native_return_state,require_native_phase
+            native_state=await read_native_return_state(self.hass,contract,provider_current=self.frame_provider_current)
+            frame_state=native_state['phase']
+            if frame_state in ('RECONCILE_REQUIRED','IMPORT_UNCERTAIN','RESUME_UNCERTAIN'):
+                # Recover only the destination's original saved operation. This
+                # never creates a replacement ID or treats uncertainty as expiry.
+                saved_id=native_state['return_id']
+                saved=candidate.status(saved_id,include_snapshot=True) if saved_id else None
+                if (not native_state['frozen'] or saved is None or
+                    saved.get('morph_id')!=morph_id or saved.get('target_frame')!=target_frame or
+                    saved.get('operation_state') not in ('RETURN_PREPARED','RETURNED_ANDROID')):
+                    raise TransferError('RETURN_JOURNAL_CONFLICT','uncertain destination needs its exact saved return operation')
+                from .frame_owner_delivery import refresh_existing_owner_under_lock
+                await refresh_existing_owner_under_lock(self,morph_id=morph_id,frame=target_frame,return_id=saved_id)
+                native_state=await read_native_return_state(self.hass,contract,provider_current=self.frame_provider_current)
+                frame_state=native_state['phase']
+                if native_state['return_id']!=saved_id:
+                    raise TransferError('RETURN_JOURNAL_CONFLICT','original return selection changed during recovery')
+            if ((frame_state=="FRAME_ACTIVE" and (native_state['frozen'] or native_state['generation']!=morph['generation'])) or
+                (frame_state!="FRAME_ACTIVE" and (not native_state['frozen'] or native_state['generation']+1!=morph['generation']))):
+                raise TransferError("GENERATION_CONFLICT","native frozen or active generation differs from the retained owner")
+            if frame_state=="FROZEN_FOR_HAOS":
                 if morph.get("authority") != "HAOS":
                     raise TransferError("AUTHORITY_CONFLICT", "frame and HAOS authority states disagree")
                 # The destination creates and durably saves the return ID before
@@ -447,20 +475,21 @@ class MorphTransferManager:
                 await self.hass.services.async_call(
                     "esphome", contract["request_service"], {}, blocking=True,
                 )
-                frame_state = await self._wait_frame_state(
-                    contract["state_entity"], "RETURN_REQUESTED", timeout=12,
-                )
-            if not frame_state.startswith(("RETURN_REQUESTED", "IMPORTED_INACTIVE", "FRAME_ACTIVE")):
+                native_state=await read_native_return_state(self.hass,contract,provider_current=self.frame_provider_current)
+                frame_state=require_native_phase(native_state,"RETURN_REQUESTED")
+            if frame_state not in ("RETURN_REQUESTED", "IMPORTED_INACTIVE", "FRAME_ACTIVE"):
                 raise TransferError("FRAME_NOT_READY", "destination frame has no resumable return state")
-            return_id = await self._wait_frame_value(
-                contract["state_entity"], frame_state.split("|", 1)[0],
-                contract["request_entity"], timeout=12,
-            )
+            if ((frame_state=="FRAME_ACTIVE" and (native_state['frozen'] or native_state['generation']!=morph['generation'])) or
+                (frame_state!="FRAME_ACTIVE" and (not native_state['frozen'] or native_state['generation']+1!=morph['generation']))):
+                raise TransferError("GENERATION_CONFLICT","actual destination tuple changed")
+            return_id=native_state['return_id']
             if not return_id:
                 raise TransferError("DESTINATION_ID_NOT_DURABLE", "frame did not publish its saved return id")
 
             operation = candidate.data.get("operations", {}).get(return_id)
             if operation is None:
+                if frame_state != "RETURN_REQUESTED":
+                    raise TransferError("RETURN_JOURNAL_MISSING","imported or active destination has no retained HAOS return journal; reconciliation required")
                 if morph.get("authority") != "HAOS":
                     raise TransferError("RETURN_JOURNAL_MISSING", "destination request has no HAOS recovery journal")
                 expires_at = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
@@ -471,49 +500,71 @@ class MorphTransferManager:
                     "target_frame": target_frame,
                     "expires_at": expires_at,
                 }, datetime.now(UTC))
+                require_provider_current(self)
                 await self.store.async_save(candidate.data)
+                require_provider_current(self)
                 self.ledger = candidate
             else:
                 prepared = candidate.status(return_id, include_snapshot=True)
                 if prepared.get("morph_id") != morph_id or operation.get("target_frame") != target_frame:
                     raise TransferError("RETURN_JOURNAL_CONFLICT", "saved return journal targets another Morph or frame")
 
-            # Portable-life fields remain at the payload root even when the
-            # nine-core Morph snapshot is embedded alongside them.
-            life = prepared["snapshot"]["payload"]
-            service_data = {
-                "return_id": return_id,
-                "snapshot_digest": prepared["snapshot_digest"],
-                "generation": prepared["generation"],
-                **{key: life[key] for key in (
-                    "saved_epoch_seconds", "behavior", "arousal_q8", "security_q8",
-                    "curiosity_q8", "social_q8", "fatigue_q8", "food_q8", "water_q8",
-                    "play_q8", "rest_q8", "attention_q8",
-                )},
-            }
-            if frame_state.startswith("RETURN_REQUESTED"):
-                await self.hass.services.async_call(
-                    "esphome", contract["import_service"], service_data, blocking=True,
-                )
-                frame_state = await self._wait_frame_state(
-                    contract["state_entity"], "IMPORTED_INACTIVE", timeout=12,
-                )
+            # SDK owner/checkpoint SHA and native payload SHA are distinct.
+            # Retain the SDK digest for commit/current-owner proof; send the
+            # exact payload digest selected by the native prepare operation.
+            if validate_snapshot(prepared["snapshot"])!=prepared["snapshot_digest"]:
+                raise TransferError("RETURN_JOURNAL_CONFLICT","prepared SDK checkpoint digest changed")
+            native_payload_digest=prepared["snapshot"]["sha256"]
+            if type(native_payload_digest) is not str or len(native_payload_digest)!=64:
+                raise TransferError("RETURN_JOURNAL_CONFLICT","native payload digest required")
+            service_data={"return_id":return_id,"snapshot_digest":native_payload_digest,"generation":prepared["generation"]}
+            from .frame_owner_delivery import refresh_existing_owner_under_lock
+            if frame_state!="FRAME_ACTIVE":
+                await refresh_existing_owner_under_lock(self,morph_id=morph_id,frame=target_frame,return_id=return_id)
+            if frame_state=="RETURN_REQUESTED":
+                selected_snapshot=deepcopy(prepared["snapshot"])
+                selected_owner=project_frame_owner(self,morph_id,target_frame,return_id=return_id)
+                def current_prepared():
+                    return selected_owner.current()
+                async def prepare_native(metadata):
+                    await self.hass.services.async_call("esphome",contract["prepare_import_service"],metadata,blocking=True)
+                async def fragment_native(fragments):
+                    await self.hass.services.async_call("esphome",contract["fragment_import_service"],{"fragments":fragments},blocking=True)
+                await write_prepared_native_snapshot(selected_snapshot,return_id=return_id,generation=prepared["generation"],
+                    call_prepare=prepare_native,call_fragment=fragment_native,current_source=current_prepared)
+                if not current_prepared():raise TransferError("RETURN_JOURNAL_CONFLICT","selected prepared return changed")
+                await self.hass.services.async_call("esphome",contract["import_service"],service_data,blocking=True)
+                native_state=await read_native_return_state(self.hass,contract,provider_current=self.frame_provider_current)
+                frame_state=require_native_phase(native_state,"IMPORTED_INACTIVE")
+                if not native_state['frozen'] or native_state['generation']+1!=prepared['generation'] or native_state['return_id']!=return_id:
+                    raise TransferError("RETURN_JOURNAL_CONFLICT","native imported original tuple differs")
 
             if operation is None or operation.get("state") == "RETURN_PREPARED":
-                committed = candidate.commit_return(return_id, prepared["snapshot_digest"], datetime.now(UTC))
-                await self.store.async_save(candidate.data)
-                self.ledger = candidate
+                committed_candidate = MorphTransferLedger(deepcopy(candidate.data))
+                committed = committed_candidate.commit_return(return_id, prepared["snapshot_digest"], datetime.now(UTC))
+                require_provider_current(self)
+                await self.store.async_save(committed_candidate.data)
+                require_provider_current(self)
+                self.ledger = committed_candidate
             else:
                 committed = candidate.status(return_id)
-            if not frame_state.startswith("FRAME_ACTIVE"):
+            committed_owner=project_frame_owner(self,morph_id,target_frame,return_id=return_id,committed=True)
+            if frame_state!="FRAME_ACTIVE":
+                await refresh_existing_owner_under_lock(self,morph_id=morph_id,frame=target_frame,return_id=return_id)
+            if frame_state!="FRAME_ACTIVE":
                 await self.hass.services.async_call(
                     "esphome", contract["resume_service"],
-                    {"return_id": return_id, "snapshot_digest": prepared["snapshot_digest"]},
+                    {"return_id": return_id, "snapshot_digest": native_payload_digest},
                     blocking=True,
                 )
-                frame_state = await self._wait_frame_state(
-                    contract["state_entity"], "FRAME_ACTIVE", timeout=12,
-                )
+                if not committed_owner.current():
+                    raise TransferError("RETURN_JOURNAL_CONFLICT","committed owner changed during native resume")
+                native_state=await read_native_return_state(self.hass,contract,provider_current=self.frame_provider_current)
+                frame_state=require_native_phase(native_state,"FRAME_ACTIVE")
+                if native_state['frozen'] or native_state['generation']!=prepared['generation'] or native_state['return_id']!=return_id:
+                    raise TransferError("RETURN_JOURNAL_CONFLICT","native resumed original tuple differs")
+            if not committed_owner.current():
+                raise TransferError("RETURN_JOURNAL_CONFLICT","committed owner changed before result")
             return {
                 "schema": "serein.morph-frame-return-result.v1",
                 "return_id": return_id,
@@ -528,6 +579,7 @@ class MorphTransferManager:
                 "operation_state": committed["operation_state"],
             }
 
+    @owned_frame_operation
     async def recall_from_frame(self, body: dict[str, Any]) -> dict[str, Any]:
         """Freeze an admitted birth frame and atomically reclaim its Morph into Horizon."""
         _exact(body, {"schema", "morph_id", "source_frame"}, "frame recall request")
@@ -537,7 +589,9 @@ class MorphTransferManager:
         contract = FRAME_CONTRACTS.get(source_frame)
         if contract is None:
             raise TransferError("FRAME_REFLEX_UNPROVEN", "this frame has no admitted full-recall contract")
+        require_complete_frame_transport(self.hass,contract,returning=False)
         async with self.lock:
+            require_provider_current(self)
             now = datetime.now(UTC)
             candidate = MorphTransferLedger(deepcopy(self.ledger.data))
             candidate.reconcile_expired(now)
@@ -548,68 +602,65 @@ class MorphTransferManager:
                 raise TransferError("WRONG_LINEAGE", "recall source is not the retained birth frame")
             if morph.get("authority") != source_frame:
                 raise TransferError("AUTHORITY_CONFLICT", "birth frame does not own the current generation")
-            state = self.hass.states.get(contract["state_entity"])
-            state_text = "" if state is None else str(state.state)
-            expected = f"FRAME_ACTIVE|generation={morph['generation']}|frozen=no"
-            if state_text != expected:
+            from .frame_native_return_state import read_native_return_state,require_native_phase
+            state=await read_native_return_state(self.hass,contract,provider_current=self.frame_provider_current)
+            if state['phase']!="FRAME_ACTIVE" or state['frozen'] or state['generation']!=morph['generation']:
                 raise TransferError("FRAME_NOT_READY", "frame generation or authority does not match HAOS")
-            transfer_id = f"sentinel-{int(morph['generation']) + 1}-{uuid.uuid4().hex}"
+            guard=self.hass.data.get(GUARD_DATA_KEY)
+            registrations={key:self.hass.services.async_services_for_domain('esphome').get(contract[key]) for key in ('native_read_service','native_state_service','freeze_service')}
+            def native_current():return isinstance(guard,FrameNativeAdminGuard) and guard.hass is self.hass and all(guard.protected(contract[key]) and self.hass.services.async_services_for_domain('esphome').get(contract[key]) is value for key,value in registrations.items())
+            if not native_current():raise TransferError("FRAME_OWNER_BOUNDARY_UNAVAILABLE","exact native source changed")
+            transfer_id = f"frame-{int(morph['generation']) + 1}-{uuid.uuid4().hex}"
             await self.hass.services.async_call("esphome", contract["freeze_service"],
                                                 {"transfer_id": transfer_id}, blocking=True)
-            frozen = await self._wait_frame_state(contract["state_entity"], "FROZEN_FOR_HAOS", timeout=12)
-            if f"generation={morph['generation']}" not in frozen:
+            frozen=await read_native_return_state(self.hass,contract,provider_current=self.frame_provider_current)
+            require_native_phase(frozen,"FROZEN_FOR_HAOS")
+            if not frozen['frozen'] or frozen['generation']!=morph['generation'] or not native_current():
                 raise TransferError("GENERATION_CONFLICT", "frame froze a different generation")
-            values: dict[str, str] = {}
-            for key in ("portable_core_entity", "engine_extension_entity", "core_contract_entity"):
-                entity = self.hass.states.get(contract[key])
-                value = "" if entity is None else str(entity.state)
-                if value in {"", "unknown", "unavailable"}:
-                    raise TransferError("FRAME_STATE_INCOMPLETE", "frozen frame state is unavailable")
-                values[key] = value
-            offer = build_frame_recall_offer(morph, transfer_id, values["portable_core_entity"],
-                                             values["engine_extension_entity"],
-                                             values["core_contract_entity"], datetime.now(UTC))
+            selected=deepcopy(morph)
+            def current_frozen():
+                actual=self.ledger.data["morphs"].get(morph_id)
+                # Each native full-checkpoint page independently verifies the
+                # same frozen phase and this exact transfer ID on the Frame.
+                return actual==selected and native_current()
+            async def page(part,digest):
+                return await self.hass.services.async_call("esphome",contract["native_read_service"],
+                    {"first_part":part,"expected_digest":digest,"transfer_id":transfer_id},
+                    blocking=True,return_response=True)
+            snapshot=await read_frozen_frame_snapshot(page,lambda:int(asyncio.get_running_loop().time()*1000),
+                previous_snapshot=selected["snapshot"],founder_id=selected["founder_id"],
+                engine_version=selected["engine_version"],current_source=current_frozen)
+            if not current_frozen():raise TransferError("FRAME_SOURCE_CHANGED","frozen owner selection changed")
+            frozen=await read_native_return_state(self.hass,contract,provider_current=self.frame_provider_current)
+            if frozen['phase']!="FROZEN_FOR_HAOS" or not frozen['frozen'] or frozen['generation']!=selected['generation'] or not current_frozen():
+                raise TransferError("FRAME_SOURCE_CHANGED","actual native source changed after full snapshot read")
+            offer=build_frame_recall_offer(selected,transfer_id,snapshot,datetime.now(UTC))
             prepared = candidate.prepare_inbound(offer, datetime.now(UTC))
+            require_provider_current(self)
             await self.store.async_save(candidate.data)
+            require_provider_current(self)
             self.ledger = candidate
-            active = candidate.commit_inbound(transfer_id, prepared["snapshot_digest"], datetime.now(UTC))
+            # PREPARED is the published durable boundary. Commit/place on a
+            # detached ledger so a failed final save cannot advance live RAM.
+            committed_candidate = MorphTransferLedger(deepcopy(candidate.data))
+            active = committed_candidate.commit_inbound(transfer_id, prepared["snapshot_digest"], datetime.now(UTC))
             from ._vendor.morph_engine.habitat import place_morph
-            placed = place_morph(candidate, {"schema": "serein.morph-habitat.v1",
+            placed = place_morph(committed_candidate, {"schema": "serein.morph-habitat.v1",
                                              "event_id": f"horizon-{transfer_id}",
                                              "morph_id": morph_id, "place": "HORIZON"}, datetime.now(UTC))
-            await self.store.async_save(candidate.data)
-            self.ledger = candidate
+            require_provider_current(self)
+            await self.store.async_save(committed_candidate.data)
+            require_provider_current(self)
+            self.ledger = committed_candidate
             return {"schema": "serein.morph-frame-recall-result.v1", "transfer_id": transfer_id,
                     "morph_id": morph_id, "source_frame": source_frame,
                     "snapshot_digest": active["snapshot_digest"], "generation": active["generation"],
                     "custody_committed": active["authority"] == "HAOS",
-                    "source_state_durable": frozen.startswith("FROZEN_FOR_HAOS"),
+                    "source_state_durable": frozen['phase']=="FROZEN_FOR_HAOS" and frozen['frozen'],
                     "destination_state_durable": True, "destination_render_verified": False,
                     "place": placed["place"], "operation_state": active["operation_state"]}
 
-    async def _wait_frame_state(self, entity_id: str, prefix: str, timeout: int) -> str:
-        deadline = asyncio.get_running_loop().time() + timeout
-        while asyncio.get_running_loop().time() < deadline:
-            state = self.hass.states.get(entity_id)
-            value = "" if state is None else str(state.state)
-            if value.startswith(prefix):
-                return value
-            await asyncio.sleep(0.25)
-        raise TransferError("FRAME_ACK_TIMEOUT", f"frame did not acknowledge {prefix}")
-
-    async def _wait_frame_value(self, state_entity: str, state_prefix: str,
-                                value_entity: str, timeout: int) -> str:
-        deadline = asyncio.get_running_loop().time() + timeout
-        while asyncio.get_running_loop().time() < deadline:
-            state = self.hass.states.get(state_entity)
-            value = self.hass.states.get(value_entity)
-            state_text = "" if state is None else str(state.state)
-            value_text = "" if value is None else str(value.state)
-            if state_text.startswith(state_prefix) and value_text not in {"", "unknown", "unavailable"}:
-                return value_text
-            await asyncio.sleep(0.25)
-        raise TransferError("FRAME_ACK_TIMEOUT", "frame did not publish its return request")
-
+    @owned_frame_operation
     async def tick_habitats(self) -> None:
         """Persist one bounded interval for every HAOS-owned active Morph."""
         from .migration import legacy_engine_enabled
@@ -622,11 +673,10 @@ class MorphTransferManager:
             run_automatic_reflexes,
             run_social_reflexes,
         )
-        from ._vendor.morph_engine.morph_window import build_morph_window
-
         started = perf_counter()
-        frame_windows: list[tuple[str, dict[str, Any]]] = []
+        frame_windows = []
         async with self.lock:
+            require_provider_current(self)
             now = datetime.now(UTC)
             candidate = MorphTransferLedger(deepcopy(self.ledger.data))
             changed = candidate.reconcile_expired(now)
@@ -644,35 +694,22 @@ class MorphTransferManager:
             social_changed = run_social_reflexes(candidate, now)
             changed = social_changed or changed
             if changed:
+                require_provider_current(self)
                 await self.store.async_save(candidate.data)
+                require_provider_current(self)
                 self.ledger = candidate
-            # Build only reduced, read-only Window packets while the exact
-            # ledger generation is locked.  Delivery happens after release so
-            # a sleeping/offline Frame can never stall Morph life.
-            for morph_id, morph in candidate.data["morphs"].items():
-                contract = FRAME_CONTRACTS.get(str(morph.get("source_frame")))
-                if not contract or not contract.get("window_service"):
-                    continue
-                status = habitat_status(candidate, morph_id, now)
-                window = build_morph_window(status, candidate.data["operations"], now)
-                frame_windows.append((str(contract["window_service"]), {
-                    "schema": window["schema"],
-                    "morph_id": window["morph_id"],
-                    "display_name": window["display_name"],
-                    "window_state": window["state"],
-                    "authority": window["authority"],
-                    "place": window["place"],
-                    "custody_revision": int(window["custody_revision"]),
-                    "lineage_generation": int(window.get("lineage_generation") or 0),
-                    "snapshot_digest": window["snapshot_digest"],
-                    "scene_kind": window["scene"]["kind"],
-                    "scene_expression": window["scene"]["expression"],
-                    "palette_primary": window["avatar"]["palette"][1],
-                    "palette_accent": window["avatar"]["palette"][2],
-                    "avatar_rows": "/".join(window["avatar"]["rows"]),
-                    "avatar_digest": window["avatar"]["avatar_digest"],
-                    "window_digest": window["window_digest"],
-                }))
+            # Capture a complete SERN source under the actual owner lock.
+            # Delivery remains below custody/life and uses no alternate packet.
+            for morph_id,morph in candidate.data["morphs"].items():
+                contract=FRAME_CONTRACTS.get(str(morph.get("source_frame")))
+                if not contract or not contract.get("window_service"):continue
+                service=str(contract["window_service"])
+                if canonical_window_service(self.hass,service) is None:continue
+                status=habitat_status(candidate,morph_id,now)
+                selected=candidate.current_snapshot(morph_id)
+                state=emit_native_window(selected["snapshot"],status,candidate.data["operations"],now,
+                    current_source=lambda:self.lock.locked() and candidate.current_snapshot(morph_id)==selected)
+                frame_windows.append((service,state,morph_id,deepcopy(morph),deepcopy(candidate.data["operations"])))
             self.metrics.record_storage_decision(performed=changed)
             self.metrics.record_tick(started, evaluated=evaluated, advanced=advanced)
             for notice in notices:
@@ -682,21 +719,46 @@ class MorphTransferManager:
                     {"notification_id": notice["id"], "title": title, "message": message},
                     blocking=False,
                 )
-        for service, payload in frame_windows:
-            if not self.hass.services.has_service("esphome", service):
-                continue
+        for service,state,morph_id,source_morph,source_operations in frame_windows:
+            selected_service=canonical_window_service(self.hass,service)
+            if selected_service is None:continue
+            async def current_window():
+                async with self.lock:
+                    require_provider_current(self)
+                    return (canonical_window_service(self.hass,service) is selected_service and
+                            self.ledger.data["morphs"].get(morph_id)==source_morph and
+                            self.ledger.data["operations"]==source_operations)
+            async def deliver_fragment(payload):
+                require_provider_current(self)
+                await self.hass.services.async_call("esphome",service,payload,blocking=True)
             try:
-                await self.hass.services.async_call(
-                    "esphome", service, payload, blocking=False,
-                )
+                # Window and its private-read owner must select the SAME actual
+                # checkpoint. Background HAOS care may change its body each
+                # tick; an old cached owner cannot authorize a newer Window.
+                from .frame_native_return_state import read_native_return_state
+                from .frame_owner_delivery import refresh_existing_owner_under_lock
+                contract=FRAME_CONTRACTS[source_morph['source_frame']]
+                async with self.lock:
+                    require_provider_current(self)
+                    if self.ledger.data['morphs'].get(morph_id)!=source_morph or self.ledger.data['operations']!=source_operations:continue
+                    observed=await read_native_return_state(self.hass,contract,provider_current=self.frame_provider_current)
+                    pending=observed['return_id'] if observed['frozen'] and observed['phase'] in ('RETURN_REQUESTED','IMPORTED_INACTIVE','RESUME_COMMITTED','RECONCILE_REQUIRED','IMPORT_UNCERTAIN','RESUME_UNCERTAIN') else ''
+                    await refresh_existing_owner_under_lock(self,morph_id=morph_id,frame=source_morph['source_frame'],return_id=pending)
+                await write_native_window(state,call_fragment=deliver_fragment,current_source=current_window)
             except Exception:
-                # Presentation delivery is deliberately below custody/life.
-                # The next scheduler interval retries without changing truth.
+                # Source withdrawal or a sleeping Frame never changes custody
+                # or rolls back life. A later tick creates its own fresh state.
                 continue
 
 
 async def async_setup_morph_transfer(hass: HomeAssistant) -> None:
+    from .frame_native_admin_guard import ensure_frame_native_admin_guard
+    from .frame_owner_services import register_frame_owner_services
+    ensure_frame_native_admin_guard(hass)
     if DATA_KEY in hass.data:
+        if not isinstance(hass.data[DATA_KEY],MorphTransferManager) or hass.data[DATA_KEY].hass is not hass:
+            raise RuntimeError('actual Morph provider manager ownership conflict')
+        register_frame_owner_services(hass,hass.data[DATA_KEY])
         return
     store = Store[dict[str, Any]](hass, STORE_VERSION, STORE_KEY, private=True, atomic_writes=True)
     data = await store.async_load()
@@ -721,5 +783,9 @@ async def async_setup_morph_transfer(hass: HomeAssistant) -> None:
     manager = MorphTransferManager(hass, ledger)
     manager.store = store
     hass.data[DATA_KEY] = manager
+    try:register_frame_owner_services(hass,manager)
+    except Exception:
+        if hass.data.get(DATA_KEY) is manager:hass.data.pop(DATA_KEY,None)
+        raise
     hass.http.register_view(MorphTransferView)
     hass.http.register_view(MorphTransferStatusView)

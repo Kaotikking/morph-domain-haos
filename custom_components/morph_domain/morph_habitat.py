@@ -11,10 +11,12 @@ import voluptuous as vol
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.service import async_register_admin_service
 
 from .morph_transfer import DATA_KEY, MorphTransferManager, TransferError
 from .http_policy import admin_authorized
-from .sern import SernEnvelopeError, validate_envelope
+from .frame_native_admin_guard import ensure_frame_native_admin_guard
+from .sern import SernStateError, validate_sern_state
 from ._vendor.morph_engine.habitat import *
 
 
@@ -22,7 +24,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class MorphSernView(HomeAssistantView):
-    """Validate and acknowledge SERN control envelopes without moving custody."""
+    """Validate the sole whole SERN state without moving custody."""
 
     url = "/api/morph-domain/v1/sern/validate"
     name = "api:morph-domain:v1:sern:validate"
@@ -30,15 +32,15 @@ class MorphSernView(HomeAssistantView):
 
     async def post(self, request: Any) -> Any:
         try:
-            envelope = validate_envelope(await request.json())
+            state = validate_sern_state(await request.read())
             return self.json({
                 "ok": True,
-                "schema": envelope.as_dict()["schema"],
-                "message_id": envelope.message_id,
-                "digest": envelope.digest,
+                "format": "SERN",
+                "digest": state.packet.sha256,
+                "lineage_generation": state.sdk_state()["root"]["identity"]["generation"],
                 "custody_changed": False,
             })
-        except SernEnvelopeError as err:
+        except SernStateError as err:
             return self.json(
                 {"ok": False, "error": {"code": err.code, "message": str(err)}},
                 status_code=400,
@@ -73,7 +75,9 @@ class MorphHabitatView(HomeAssistantView):
                 result = await manager.recall_from_frame(body)
             else:
                 result = await manager.handle_habitat(action, body)
-            return self.json({"ok": True, "result": result})
+            response=self.json({"ok": True, "result": result})
+            if action=="window":response.headers["Cache-Control"]="no-store"
+            return response
         except TransferError as err:
             return self.json({"ok": False, "error": {"code": err.code, "message": str(err)}}, status_code=409)
         except (TypeError, ValueError):
@@ -136,10 +140,14 @@ class MorphWindowView(HomeAssistantView):
     requires_auth = True
 
     async def get(self, request: Any, morph_id: str) -> Any:
+        if not admin_authorized("habitat", "window", request.get("hass_user")):
+            return self.json({"ok":False,"error":{"code":"ADMIN_REQUIRED","message":"full canonical Window state requires administrator authority"}},status_code=403)
         manager: MorphTransferManager = request.app["hass"].data[DATA_KEY]
         try:
             result = await manager.handle_habitat("window", {"morph_id": morph_id})
-            return self.json({"ok": True, "result": result})
+            response=self.json({"ok": True, "result": result})
+            response.headers["Cache-Control"]="no-store"
+            return response
         except TransferError as err:
             return self.json({"ok": False, "error": {"code": err.code, "message": str(err)}}, status_code=409)
 
@@ -162,6 +170,7 @@ class MorphHabitatRuntimeView(HomeAssistantView):
 
 
 async def async_setup_morph_habitat(hass: HomeAssistant) -> None:
+    ensure_frame_native_admin_guard(hass)
     if HABITAT_DATA_KEY in hass.data:
         return
     hass.http.register_view(MorphHabitatView)
@@ -274,12 +283,12 @@ async def async_setup_morph_habitat(hass: HomeAssistant) -> None:
         schema=vol.Schema({vol.Required("morph_id"): str,
                            vol.Required("action"): vol.In(sorted(CARE_ACTIONS))}),
     )
-    hass.services.async_register(
-        "morph_domain", "return_to_birth_frame", handle_return_to_birth_frame,
+    async_register_admin_service(
+        hass, "morph_domain", "return_to_birth_frame", handle_return_to_birth_frame,
         schema=vol.Schema({vol.Required("morph_id"): str}),
     )
-    hass.services.async_register(
-        "morph_domain", "recall_to_horizon", handle_recall_to_horizon,
+    async_register_admin_service(
+        hass, "morph_domain", "recall_to_horizon", handle_recall_to_horizon,
         schema=vol.Schema({vol.Required("morph_id"): str}),
     )
     hass.services.async_register(

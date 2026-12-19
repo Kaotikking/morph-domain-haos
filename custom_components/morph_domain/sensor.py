@@ -113,3 +113,4 @@ class MorphDomainEngineHealthEntity(SensorEntity):
         self._attr_native_value = snapshot["last_tick_duration_ms"]
         self._attr_extra_state_attributes = snapshot
 
+

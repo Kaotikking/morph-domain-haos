@@ -11,5 +11,19 @@
       "already_configured": "MorphDomain is already installed.",
       "legacy_engine_active": "Disable Serein Gateway before installing MorphDomain so only one life engine can run."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Native Frame bindings",
+        "description": "Installation-owned JSON mapping of exact Frame contracts and owner targets. Empty mapping disables native Frame routing.",
+        "data": {
+          "frame_bindings": "Frame bindings JSON"
+        }
+      }
+    },
+    "error": {
+      "invalid_frame_bindings": "The native Frame bindings are invalid."
+    }
   }
 }

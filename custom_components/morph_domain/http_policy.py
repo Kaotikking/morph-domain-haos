@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-TRANSFER_READ_ACTIONS = frozenset({"status", "evidence", "current-snapshot"})
+TRANSFER_READ_ACTIONS = frozenset({"status", "evidence", "current-snapshot", "current-sern", "current-sern-page", "current-owner-sern"})
 HABITAT_READ_ACTIONS = frozenset({"list", "status", "history", "starter-status", "chronicle-page", "window",
                                   "battle-preview", "battle-history"})
 _READ_ACTIONS = {
@@ -15,9 +15,9 @@ _READ_ACTIONS = {
 
 def action_requires_admin(surface: str, action: str) -> bool:
     """Return False only for exact admitted read actions."""
-    if surface == "transfer" and action == "current-snapshot":
+    if surface == "transfer" and action in {"current-snapshot", "current-sern", "current-sern-page", "current-owner-sern"}:
         return True
-    if surface == "habitat" and action == "chronicle-page":
+    if surface == "habitat" and action in {"chronicle-page", "window"}:
         return True
     return action not in _READ_ACTIONS.get(surface, frozenset())
 
